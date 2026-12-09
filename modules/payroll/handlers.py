@@ -46,6 +46,7 @@ from modules.payroll.google_sheets import (
     delete_daily_report,
     find_employee_for_telegram_user,
     find_manager_report_row,
+    find_report_by_row,
     find_report_row,
     get_active_period,
     list_bonuses_in_period,
@@ -356,29 +357,33 @@ def kpi_keyboard(prefix, back_target=None):
     return InlineKeyboardMarkup(rows)
 
 
-def edit_field_keyboard(include_shift_type=False):
+def edit_field_keyboard(include_shift_type=False, allow_delete=True):
     rows = [
         [InlineKeyboardButton("Дата отчета", callback_data="editfield:date")],
         [InlineKeyboardButton("Рабочий промежуток", callback_data="editfield:interval")],
     ]
     if include_shift_type:
         rows.append([InlineKeyboardButton("Тип смены", callback_data="editfield:shift_type")])
-    rows.extend(
-        [
-            [InlineKeyboardButton("Время обеда", callback_data="editfield:lunch")],
-            [InlineKeyboardButton("Задачи", callback_data="editfield:tasks")],
-            [InlineKeyboardButton("KPI", callback_data="editfield:kpi")],
-            [InlineKeyboardButton("🗑 Удалить отчет", callback_data="editfield:delete")],
-            [InlineKeyboardButton("✅ Завершить изменение", callback_data="editfield:finish")],
-            [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
-        ]
-    )
+    rows.extend([
+        [InlineKeyboardButton("Время обеда", callback_data="editfield:lunch")],
+        [InlineKeyboardButton("Задачи", callback_data="editfield:tasks")],
+        [InlineKeyboardButton("KPI", callback_data="editfield:kpi")],
+    ])
+    if allow_delete:
+        rows.append([InlineKeyboardButton("🗑 Удалить отчет", callback_data="editfield:delete")])
+    rows.extend([
+        [InlineKeyboardButton("✅ Завершить изменение", callback_data="editfield:finish")],
+        [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
+    ])
     return InlineKeyboardMarkup(rows)
 
 
 def edit_field_keyboard_for_context(context):
     period = context.user_data.get("edit_period") or {}
-    return edit_field_keyboard(period.get("payment_mode") == PAYMENT_MODE_SHIFT)
+    return edit_field_keyboard(
+        period.get("payment_mode") == PAYMENT_MODE_SHIFT,
+        allow_delete=not context.user_data.get("edit_is_employee_self_service", False),
+    )
 
 
 def shift_type_keyboard(prefix, back_target=None):
@@ -493,6 +498,7 @@ def penalty_type_group_keyboard():
             [InlineKeyboardButton("Некачественная уборка", callback_data="pntype:poor_cleaning")],
             [InlineKeyboardButton("Офисные ключи", callback_data="pngrp:office_keys")],
             [InlineKeyboardButton("Неверное оприходование товара", callback_data="pngrp:receiving_errors")],
+            [InlineKeyboardButton("Техника безопасности", callback_data="pngrp:safety")],
             [InlineKeyboardButton("Другое", callback_data="pntype:other")],
             [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
         ]
@@ -2483,6 +2489,25 @@ async def edit_date_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return ConversationHandler.END
 
+    current_employee = current_employee_or_none(update)
+    employee_self_service = not is_manager(current_employee)
+    if employee_self_service and str(report_data.get("employee_id", "")) != str(
+        current_employee.get("employee_id", "")
+    ):
+        await query.edit_message_text(
+            "Можно изменять только собственные отчеты.",
+            reply_markup=payroll_main_keyboard(manager=False),
+        )
+        return ConversationHandler.END
+
+    if employee_self_service and report_data_to_model(report_data).get("employee_edit_used"):
+        await query.edit_message_text(
+            "Вы уже использовали единственную правку этого отчета. "
+            "Для дальнейших изменений обратитесь к руководителю.",
+            reply_markup=payroll_main_keyboard(manager=False),
+        )
+        return ConversationHandler.END
+
     period = get_period_for_date(report_date)
     if not period:
         await query.edit_message_text(
@@ -2495,8 +2520,14 @@ async def edit_date_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
     context.user_data["edit_report_data"] = report_data
     context.user_data["edit_original_date"] = report_date
     context.user_data["edit_period"] = period
+    context.user_data["edit_is_employee_self_service"] = employee_self_service
     await query.edit_message_text(
-        "Отчет найден. Что нужно изменить?",
+        (
+            "Отчет найден. Что нужно изменить?\n\n"
+            "После завершения эта единственная самостоятельная правка будет использована."
+            if employee_self_service
+            else "Отчет найден. Что нужно изменить?"
+        ),
         reply_markup=edit_field_keyboard_for_context(context),
     )
     return EDIT_FIELD
@@ -2511,6 +2542,12 @@ async def edit_field_selected(update: Update, context: ContextTypes.DEFAULT_TYPE
         return await finish_edit_report(query, context, update.effective_user)
 
     if field == "delete":
+        if context.user_data.get("edit_is_employee_self_service"):
+            await query.edit_message_text(
+                "Удалять отчеты может только руководитель.",
+                reply_markup=edit_field_keyboard_for_context(context),
+            )
+            return EDIT_FIELD
         report_data = context.user_data.get("edit_report_data") or {}
         await query.edit_message_text(
             "Удалить ежедневный отчет без возможности восстановления?\n\n"
@@ -2965,6 +3002,34 @@ async def finish_edit_report(query, context: ContextTypes.DEFAULT_TYPE, telegram
         await query.edit_message_text("Данные отчета потерялись.")
         return ConversationHandler.END
 
+    editor = find_employee_for_telegram_user(telegram_user)
+    employee_self_service = not is_manager(editor)
+    if employee_self_service:
+        _, saved_report_data = find_report_by_row(row_index)
+        if (
+            not saved_report_data
+            or str(saved_report_data.get("report_id", ""))
+            != str(report_data.get("report_id", ""))
+        ):
+            await query.edit_message_text(
+                "Отчет уже изменен или удален. Откройте его заново.",
+                reply_markup=payroll_main_keyboard(manager=False),
+            )
+            context.user_data.clear()
+            return ConversationHandler.END
+        if str(saved_report_data.get("employee_id", "")) != str((editor or {}).get("employee_id", "")):
+            await query.edit_message_text("Можно изменять только собственные отчеты.")
+            context.user_data.clear()
+            return ConversationHandler.END
+        if report_data_to_model(saved_report_data).get("employee_edit_used"):
+            await query.edit_message_text(
+                "Единственная самостоятельная правка этого отчета уже использована. "
+                "Обратитесь к руководителю.",
+                reply_markup=payroll_main_keyboard(manager=False),
+            )
+            context.user_data.clear()
+            return ConversationHandler.END
+
     old_model = report_data_to_model(report_data)
     await delete_old_report_message(context, old_model)
 
@@ -2972,8 +3037,10 @@ async def finish_edit_report(query, context: ContextTypes.DEFAULT_TYPE, telegram
     model["kpi_sum"] = calculate_kpi_sum(model["kpi_items"])
     report_data["KPI сумма"] = model["kpi_sum"]
     report_data["Обновлено"] = now_str()
+    if employee_self_service:
+        report_data["Правка сотрудника использована"] = "TRUE"
 
-    manager = is_manager(find_employee_for_telegram_user(telegram_user))
+    manager = is_manager(editor)
     delivered_to_private_target = (
         is_warehouse_manager(model.get("employee"))
         and report_belongs_to_telegram_user(model, telegram_user)
@@ -4014,6 +4081,8 @@ async def penalty_type_selected(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data["penalty_category"] = penalty_type.get("category", "Другое")
     context.user_data["penalty_type_name"] = penalty_type["name"]
     context.user_data["penalty_manual_amount"] = bool(penalty_type.get("manual_amount"))
+    context.user_data["penalty_min_amount"] = penalty_type.get("min_amount")
+    context.user_data["penalty_max_amount"] = penalty_type.get("max_amount")
     coefficient = get_employee_penalty_coefficient(
         context.user_data["employee_id"],
         context.user_data["penalty_category"],
@@ -4028,8 +4097,11 @@ async def penalty_type_selected(update: Update, context: ContextTypes.DEFAULT_TY
     else:
         context.user_data.pop("penalty_amount", None)
 
+    note = penalty_type.get("note")
+    note_text = f"\n\nВажно: {note}" if note else ""
     await query.edit_message_text(
-        f"Тип штрафа: {penalty_type['name']}\n\nВведите комментарий с деталями штрафа:",
+        f"Тип штрафа: {penalty_type['name']}"
+        f"{note_text}\n\nВведите комментарий с деталями штрафа:",
         reply_markup=payroll_back_keyboard(),
     )
     return PENALTY_COMMENT
@@ -4044,7 +4116,15 @@ async def penalty_comment_received(update: Update, context: ContextTypes.DEFAULT
     context.user_data["penalty_comment"] = comment
 
     if context.user_data.get("penalty_manual_amount"):
-        await update.message.reply_text("Введите сумму штрафа:", reply_markup=payroll_back_keyboard())
+        min_amount = context.user_data.get("penalty_min_amount")
+        max_amount = context.user_data.get("penalty_max_amount")
+        if min_amount is not None:
+            amount_prompt = f"Введите сумму штрафа от {money(min_amount)} ₽:"
+        elif max_amount is not None:
+            amount_prompt = f"Введите сумму штрафа до {money(max_amount)} ₽:"
+        else:
+            amount_prompt = "Введите сумму штрафа:"
+        await update.message.reply_text(amount_prompt, reply_markup=payroll_back_keyboard())
         return PENALTY_AMOUNT
 
     await update.message.reply_text(
@@ -4059,6 +4139,21 @@ async def penalty_amount_received(update: Update, context: ContextTypes.DEFAULT_
     amount = parse_positive_amount(update.message.text)
     if amount is None:
         await update.message.reply_text("Введите сумму числом больше 0:")
+        return PENALTY_AMOUNT
+
+    min_amount = context.user_data.get("penalty_min_amount")
+    max_amount = context.user_data.get("penalty_max_amount")
+    if min_amount is not None and amount < safe_float(min_amount):
+        await update.message.reply_text(
+            f"Для этого нарушения штраф должен быть не меньше {money(min_amount)} ₽. "
+            "Введите сумму заново:"
+        )
+        return PENALTY_AMOUNT
+    if max_amount is not None and amount > safe_float(max_amount):
+        await update.message.reply_text(
+            f"Для этого нарушения штраф не должен превышать {money(max_amount)} ₽. "
+            "Введите сумму заново:"
+        )
         return PENALTY_AMOUNT
 
     coefficient = context.user_data.get("penalty_coefficient", 1.0)

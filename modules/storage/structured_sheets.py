@@ -40,6 +40,7 @@ SHEET_TABLES = {
             ("telegram_message_id", "telegram_message_id"),
             ("Создано", "created_at_text"),
             ("Обновлено", "updated_at_text"),
+            ("Правка сотрудника использована", "employee_edit_used"),
         ],
     },
     ("payroll", "Отчеты руководителя склада"): {

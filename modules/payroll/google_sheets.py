@@ -80,6 +80,7 @@ REPORT_HEADERS = [
     "telegram_message_id",
     "Создано",
     "Обновлено",
+    "Правка сотрудника использована",
 ]
 
 MANAGER_REPORT_HEADERS = [
@@ -979,6 +980,7 @@ def append_daily_report(
         telegram_data.get("message_id", ""),
         created_at,
         created_at,
+        "FALSE",
     ]
     ws.append_row(row)
     upsert_daily_kpi_row(employee, report_date, hours, kpi_items, shift_type=shift_type)
@@ -1065,6 +1067,9 @@ def report_data_to_model(report_data):
         "telegram_message_id": report_data.get("telegram_message_id", ""),
         "created_at": report_data.get("Создано", ""),
         "updated_at": report_data.get("Обновлено", ""),
+        "employee_edit_used": safe_bool(
+            report_data.get("Правка сотрудника использована", "")
+        ),
     }
 
 
