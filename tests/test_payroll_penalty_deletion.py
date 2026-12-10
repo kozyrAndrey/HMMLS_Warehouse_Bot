@@ -2,10 +2,19 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from modules.payroll.google_sheets import PENALTY_HEADERS, delete_penalty
+from modules.payroll.google_sheets import (
+    PENALTY_HEADERS,
+    PENALTY_TYPE_HEADERS,
+    create_custom_penalty_type,
+    delete_custom_penalty_type,
+    delete_penalty,
+    list_custom_penalty_types,
+)
 from modules.payroll.handlers import (
     delete_penalty_topic_messages,
     penalties_keyboard,
+    penalty_type_group_keyboard,
+    penalty_type_keyboard,
     payroll_main_keyboard,
     send_penalty_to_topic,
 )
@@ -40,12 +49,67 @@ class PenaltyDeletionTests(unittest.TestCase):
         ]
         self.assertIn("pay:add_penalty", penalty_callbacks)
         self.assertIn("pay:delete_penalty", penalty_callbacks)
+        self.assertIn("pay:add_penalty_type", penalty_callbacks)
+        self.assertIn("pay:delete_penalty_type", penalty_callbacks)
         employee_callbacks = [
             button.callback_data
             for row in payroll_main_keyboard(manager=False).inline_keyboard
             for button in row
         ]
         self.assertNotIn("pay:penalties", employee_callbacks)
+
+
+class MutableFakeWorksheet(FakeWorksheet):
+    def get_all_records(self, numericise_ignore=None):
+        headers = self.values[0]
+        return [dict(zip(headers, row)) for row in self.values[1:]]
+
+    def append_row(self, row):
+        self.values.append(row)
+
+
+class CustomPenaltyTypeTests(unittest.TestCase):
+    def test_create_list_and_delete_custom_penalty_type(self):
+        worksheet = MutableFakeWorksheet([PENALTY_TYPE_HEADERS])
+        with (
+            patch("modules.payroll.google_sheets.get_worksheet", return_value=worksheet),
+            patch("modules.payroll.google_sheets.now_str", return_value="10.12.2026 12:00:00"),
+        ):
+            penalty_type_id = create_custom_penalty_type(
+                "Упаковка", "Повреждённая упаковка", 750, "Руководитель"
+            )
+            items = list_custom_penalty_types()
+            deleted = delete_custom_penalty_type(penalty_type_id)
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["category"], "Упаковка")
+        self.assertEqual(items[0]["amount"], 750)
+        self.assertFalse(items[0]["manual_amount"])
+        self.assertEqual(deleted["name"], "Повреждённая упаковка")
+        self.assertEqual(worksheet.deleted_rows, [2])
+
+    def test_custom_types_are_available_in_penalty_picker(self):
+        item = {
+            "penalty_type_id": "custom_123",
+            "category": "Упаковка",
+            "name": "Повреждённая упаковка",
+            "amount": 750,
+            "manual_amount": False,
+        }
+        with patch("modules.payroll.handlers.list_custom_penalty_types", return_value=[item]):
+            group_callbacks = [
+                button.callback_data
+                for row in penalty_type_group_keyboard().inline_keyboard
+                for button in row
+            ]
+            type_callbacks = [
+                button.callback_data
+                for row in penalty_type_keyboard("custom").inline_keyboard
+                for button in row
+            ]
+
+        self.assertIn("pngrp:custom", group_callbacks)
+        self.assertIn("pntype:custom_123", type_callbacks)
 
     def test_delete_penalty_uses_unique_id_and_returns_deleted_record(self):
         row = [

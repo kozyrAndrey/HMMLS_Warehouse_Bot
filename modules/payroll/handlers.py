@@ -61,8 +61,12 @@ from modules.payroll.google_sheets import (
     kpi_to_json,
     calculate_kpi_sum,
     count_employee_penalties_by_type,
+    create_custom_penalty_type,
+    delete_custom_penalty_type,
+    get_custom_penalty_type,
     get_employee_penalty_coefficient,
     get_penalties_in_period,
+    list_custom_penalty_types,
     money,
     report_data_to_model,
     safe_float,
@@ -165,6 +169,10 @@ MSK_TZ = ZoneInfo("Europe/Moscow")
 CREATE_MANAGER_DATE = 356
 PENALTY_DELETE_SELECT = 357
 PERIOD_EDIT_SELECT = 358
+PENALTY_TYPE_CREATE_CATEGORY = 359
+PENALTY_TYPE_CREATE_NAME = 360
+PENALTY_TYPE_CREATE_AMOUNT = 361
+PENALTY_TYPE_DELETE_SELECT = 362
 
 
 # ============================================================
@@ -230,6 +238,8 @@ def penalties_keyboard():
         [
             [InlineKeyboardButton("➕ Добавить штраф", callback_data="pay:add_penalty")],
             [InlineKeyboardButton("🗑 Удалить штраф", callback_data="pay:delete_penalty")],
+            [InlineKeyboardButton("➕ Новый вид штрафа", callback_data="pay:add_penalty_type")],
+            [InlineKeyboardButton("🗑 Удалить вид штрафа", callback_data="pay:delete_penalty_type")],
             [InlineKeyboardButton("⬅️ Назад", callback_data="section:payroll")],
         ]
     )
@@ -487,8 +497,7 @@ def cleanup_confirm_keyboard():
 
 
 def penalty_type_group_keyboard():
-    return InlineKeyboardMarkup(
-        [
+    rows = [
             [InlineKeyboardButton("Неверная отправка", callback_data="pntype:wrong_shipping")],
             [InlineKeyboardButton("Неверная инвентаризация", callback_data="pngrp:inventory")],
             [InlineKeyboardButton("Отчет позже срока", callback_data="pngrp:late_report")],
@@ -500,16 +509,29 @@ def penalty_type_group_keyboard():
             [InlineKeyboardButton("Неверное оприходование товара", callback_data="pngrp:receiving_errors")],
             [InlineKeyboardButton("Техника безопасности", callback_data="pngrp:safety")],
             [InlineKeyboardButton("Другое", callback_data="pntype:other")],
-            [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
-        ]
-    )
+    ]
+    if list_custom_penalty_types():
+        rows.append([InlineKeyboardButton("Созданные виды", callback_data="pngrp:custom")])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")])
+    return InlineKeyboardMarkup(rows)
 
 
 def penalty_type_keyboard(group_id):
-    group = PENALTY_TYPE_GROUPS.get(group_id)
     rows = []
 
-    if group:
+    if group_id == "custom":
+        for penalty_type in list_custom_penalty_types():
+            rows.append([
+                InlineKeyboardButton(
+                    penalty_type["name"],
+                    callback_data=f"pntype:{penalty_type['penalty_type_id']}",
+                )
+            ])
+        group = {"name": "Созданные виды"}
+    else:
+        group = PENALTY_TYPE_GROUPS.get(group_id)
+
+    if group and group_id != "custom":
         for penalty_type_id in group["items"]:
             penalty_type = PENALTY_TYPES[penalty_type_id]
             rows.append(
@@ -3866,6 +3888,163 @@ async def penalties_menu_start(update: Update, context: ContextTypes.DEFAULT_TYP
     return ConversationHandler.END
 
 
+def custom_penalty_type_delete_keyboard(items):
+    rows = [
+        [InlineKeyboardButton(item["name"][:60], callback_data=f"pntypedel:{item['penalty_type_id']}")]
+        for item in items
+    ]
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="pay:penalties")])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def custom_penalty_type_delete_confirm_keyboard(penalty_type_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Да, удалить вид", callback_data=f"pntypedelconfirm:{penalty_type_id}")],
+        [InlineKeyboardButton("⬅️ Назад к списку", callback_data="pay:delete_penalty_type")],
+        [InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")],
+    ])
+
+
+async def penalty_type_create_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    if not is_manager(current_employee_or_none(update)):
+        await query.edit_message_text("Недостаточно прав.")
+        return ConversationHandler.END
+    await query.edit_message_text(
+        "Введите категорию нового вида штрафа (например, «Работа с товаром»):",
+        reply_markup=payroll_back_keyboard(),
+    )
+    return PENALTY_TYPE_CREATE_CATEGORY
+
+
+async def penalty_type_create_category_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    category = update.message.text.strip()
+    if not category or len(category) > 100:
+        await update.message.reply_text("Введите категорию длиной от 1 до 100 символов:")
+        return PENALTY_TYPE_CREATE_CATEGORY
+    context.user_data["new_penalty_type_category"] = category
+    await update.message.reply_text(
+        "Введите название нового вида штрафа:",
+        reply_markup=payroll_back_keyboard(),
+    )
+    return PENALTY_TYPE_CREATE_NAME
+
+
+async def penalty_type_create_name_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    if not name or len(name) > 120:
+        await update.message.reply_text("Введите название длиной от 1 до 120 символов:")
+        return PENALTY_TYPE_CREATE_NAME
+    all_names = [item.get("name", "").casefold() for item in PENALTY_TYPES.values()]
+    all_names.extend(item["name"].casefold() for item in list_custom_penalty_types())
+    if name.casefold() in all_names:
+        await update.message.reply_text("Вид штрафа с таким названием уже существует. Введите другое название:")
+        return PENALTY_TYPE_CREATE_NAME
+    context.user_data["new_penalty_type_name"] = name
+    await update.message.reply_text(
+        "Введите фиксированную сумму штрафа числом или напишите «вручную», "
+        "чтобы сумму указывали при назначении штрафа:",
+        reply_markup=payroll_back_keyboard(),
+    )
+    return PENALTY_TYPE_CREATE_AMOUNT
+
+
+async def penalty_type_create_amount_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw_value = update.message.text.strip()
+    manual_amount = raw_value.casefold() in {"вручную", "ручная", "ручной"}
+    amount = None if manual_amount else parse_positive_amount(raw_value)
+    if not manual_amount and amount is None:
+        await update.message.reply_text("Введите сумму числом больше 0 или напишите «вручную»:")
+        return PENALTY_TYPE_CREATE_AMOUNT
+
+    current = current_employee_or_none(update)
+    created_by = current["full_name"] if current else str(update.effective_user.id)
+    try:
+        create_custom_penalty_type(
+            context.user_data["new_penalty_type_category"],
+            context.user_data["new_penalty_type_name"],
+            amount,
+            created_by,
+            manual_amount=manual_amount,
+        )
+    except ValueError as error:
+        await update.message.reply_text(str(error), reply_markup=penalties_keyboard())
+        context.user_data.clear()
+        return ConversationHandler.END
+
+    amount_text = "указывается при назначении" if manual_amount else f"{money(amount)} ₽"
+    await update.message.reply_text(
+        "Новый вид штрафа создан ✅\n\n"
+        f"Категория: {context.user_data['new_penalty_type_category']}\n"
+        f"Название: {context.user_data['new_penalty_type_name']}\n"
+        f"Сумма: {amount_text}",
+        reply_markup=penalties_keyboard(),
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def penalty_type_delete_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    context.user_data.clear()
+    if not is_manager(current_employee_or_none(update)):
+        await query.edit_message_text("Недостаточно прав.")
+        return ConversationHandler.END
+    items = list_custom_penalty_types()
+    if not items:
+        await query.edit_message_text(
+            "Созданных вручную видов штрафов пока нет. Встроенные виды удалить нельзя.",
+            reply_markup=penalties_keyboard(),
+        )
+        return ConversationHandler.END
+    await query.edit_message_text(
+        "Выберите вид штрафа для удаления. Ранее назначенные штрафы сохранятся:",
+        reply_markup=custom_penalty_type_delete_keyboard(items),
+    )
+    return PENALTY_TYPE_DELETE_SELECT
+
+
+async def penalty_type_delete_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_manager(current_employee_or_none(update)):
+        await query.edit_message_text("Недостаточно прав.")
+        return ConversationHandler.END
+    penalty_type_id = query.data.replace("pntypedel:", "")
+    item = get_custom_penalty_type(penalty_type_id)
+    if not item:
+        await query.edit_message_text("Вид штрафа не найден.", reply_markup=penalties_keyboard())
+        return ConversationHandler.END
+    await query.edit_message_text(
+        f"Удалить вид штрафа «{item['name']}»?\n\nРанее назначенные штрафы останутся в истории.",
+        reply_markup=custom_penalty_type_delete_confirm_keyboard(penalty_type_id),
+    )
+    return PENALTY_TYPE_DELETE_SELECT
+
+
+async def penalty_type_delete_confirmed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_manager(current_employee_or_none(update)):
+        await query.edit_message_text("Недостаточно прав.")
+        return ConversationHandler.END
+    penalty_type_id = query.data.replace("pntypedelconfirm:", "")
+    deleted = delete_custom_penalty_type(penalty_type_id)
+    if not deleted:
+        await query.edit_message_text("Вид штрафа не найден или уже удалён.", reply_markup=penalties_keyboard())
+        return ConversationHandler.END
+    await query.edit_message_text(
+        f"Вид штрафа «{deleted['name']}» удалён ✅",
+        reply_markup=penalties_keyboard(),
+    )
+    context.user_data.clear()
+    return ConversationHandler.END
+
+
 def penalty_delete_keyboard(penalties):
     rows = []
     for index, penalty in enumerate(penalties, start=1):
@@ -4043,7 +4222,11 @@ async def penalty_type_group_selected(update: Update, context: ContextTypes.DEFA
 
     if data.startswith("pngrp:"):
         group_id = data.replace("pngrp:", "")
-        group = PENALTY_TYPE_GROUPS.get(group_id)
+        group = (
+            {"name": "Созданные виды"}
+            if group_id == "custom" and list_custom_penalty_types()
+            else PENALTY_TYPE_GROUPS.get(group_id)
+        )
         if not group:
             await query.edit_message_text("Группа штрафов не найдена.", reply_markup=penalty_type_group_keyboard())
             return PENALTY_TYPE_GROUP
@@ -4071,7 +4254,7 @@ async def penalty_type_selected(update: Update, context: ContextTypes.DEFAULT_TY
         return PENALTY_TYPE_GROUP
 
     penalty_type_id = data.replace("pntype:", "")
-    penalty_type = PENALTY_TYPES.get(penalty_type_id)
+    penalty_type = PENALTY_TYPES.get(penalty_type_id) or get_custom_penalty_type(penalty_type_id)
 
     if not penalty_type:
         await query.edit_message_text("Тип штрафа не найден. Выберите заново:", reply_markup=penalty_type_group_keyboard())
@@ -4707,6 +4890,8 @@ def get_payroll_conversation_handler():
             CallbackQueryHandler(penalties_menu_start, pattern=r"^pay:penalties$"),
             CallbackQueryHandler(penalty_start, pattern=r"^pay:add_penalty$"),
             CallbackQueryHandler(penalty_delete_start, pattern=r"^pay:delete_penalty$"),
+            CallbackQueryHandler(penalty_type_create_start, pattern=r"^pay:add_penalty_type$"),
+            CallbackQueryHandler(penalty_type_delete_start, pattern=r"^pay:delete_penalty_type$"),
             CallbackQueryHandler(bonuses_menu_start, pattern=r"^pay:bonuses$"),
             CallbackQueryHandler(bonus_start, pattern=r"^bonus:add$"),
             CallbackQueryHandler(bonus_view_start, pattern=r"^bonus:view$"),
@@ -4829,6 +5014,25 @@ def get_payroll_conversation_handler():
                 CallbackQueryHandler(penalty_delete_selected, pattern=r"^penaltydel:"),
                 CallbackQueryHandler(penalty_delete_confirmed, pattern=r"^penaltydelconfirm:"),
                 CallbackQueryHandler(penalty_delete_start, pattern=r"^pay:delete_penalty$"),
+                CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
+            ],
+            PENALTY_TYPE_CREATE_CATEGORY: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, penalty_type_create_category_received),
+                CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
+            ],
+            PENALTY_TYPE_CREATE_NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, penalty_type_create_name_received),
+                CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
+            ],
+            PENALTY_TYPE_CREATE_AMOUNT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, penalty_type_create_amount_received),
+                CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
+            ],
+            PENALTY_TYPE_DELETE_SELECT: [
+                CallbackQueryHandler(penalty_type_delete_confirmed, pattern=r"^pntypedelconfirm:"),
+                CallbackQueryHandler(penalty_type_delete_selected, pattern=r"^pntypedel:"),
+                CallbackQueryHandler(penalty_type_delete_start, pattern=r"^pay:delete_penalty_type$"),
+                CallbackQueryHandler(penalties_menu_start, pattern=r"^pay:penalties$"),
                 CallbackQueryHandler(payroll_cancel, pattern=r"^pay:cancel$"),
             ],
             BONUS_EMPLOYEE: [
