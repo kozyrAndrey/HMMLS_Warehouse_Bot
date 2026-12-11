@@ -3,7 +3,7 @@ import os
 from copy import deepcopy
 import re
 import uuid
-from decimal import InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -341,6 +341,26 @@ def employees_keyboard(prefix, include_cancel=True):
         )
     if include_cancel:
         rows.append([InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def penalty_employees_keyboard(selected_employee_ids=None):
+    selected = {str(employee_id) for employee_id in (selected_employee_ids or [])}
+    rows = []
+    for employee in get_employees():
+        employee_id = str(employee["employee_id"])
+        marker = "✅" if employee_id in selected else "▫️"
+        rows.append(
+            [InlineKeyboardButton(
+                f"{marker} {employee['full_name']}",
+                callback_data=f"pnemp:{employee_id}",
+            )]
+        )
+    rows.append([InlineKeyboardButton(
+        f"✅ Готово ({len(selected)})",
+        callback_data="pnemp:done",
+    )])
+    rows.append([InlineKeyboardButton("❌ Отмена", callback_data="pay:cancel")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -4182,7 +4202,11 @@ async def penalty_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("Недостаточно прав.")
         return ConversationHandler.END
 
-    await query.edit_message_text("Выберите сотрудника для штрафа:", reply_markup=employees_keyboard("pnemp"))
+    context.user_data["employee_ids"] = []
+    await query.edit_message_text(
+        "Выберите одного или нескольких сотрудников для штрафа, затем нажмите «Готово»:",
+        reply_markup=penalty_employees_keyboard(),
+    )
     return PENALTY_EMPLOYEE
 
 
@@ -4190,14 +4214,41 @@ async def penalty_employee_selected(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query
     await query.answer()
     employee_id = query.data.replace("pnemp:", "")
+
+    if employee_id == "done":
+        employee_ids = context.user_data.get("employee_ids", [])
+        if not employee_ids:
+            await query.edit_message_text(
+                "Выберите хотя бы одного сотрудника, затем нажмите «Готово»:",
+                reply_markup=penalty_employees_keyboard(),
+            )
+            return PENALTY_EMPLOYEE
+        # Оставляем employee_id для совместимости со старыми одноадресными сценариями.
+        context.user_data["employee_id"] = employee_ids[0]
+        await query.edit_message_text(
+            "Введите дату штрафа в формате ДД.ММ.ГГГГ:",
+            reply_markup=payroll_back_keyboard(),
+        )
+        return PENALTY_DATE
+
     employee = get_employee_by_id(employee_id)
     if not employee:
-        await query.edit_message_text("Сотрудник не найден.", reply_markup=payroll_back_keyboard())
+        await query.edit_message_text(
+            "Сотрудник не найден. Выберите сотрудников заново:",
+            reply_markup=penalty_employees_keyboard(context.user_data.get("employee_ids")),
+        )
         return PENALTY_EMPLOYEE
 
-    context.user_data["employee_id"] = employee_id
-    await query.edit_message_text("Введите дату штрафа в формате ДД.ММ.ГГГГ:", reply_markup=payroll_back_keyboard())
-    return PENALTY_DATE
+    employee_ids = context.user_data.setdefault("employee_ids", [])
+    if employee_id in employee_ids:
+        employee_ids.remove(employee_id)
+    else:
+        employee_ids.append(employee_id)
+    await query.edit_message_text(
+        "Выберите одного или нескольких сотрудников для штрафа, затем нажмите «Готово»:",
+        reply_markup=penalty_employees_keyboard(employee_ids),
+    )
+    return PENALTY_EMPLOYEE
 
 
 async def penalty_date_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4266,17 +4317,21 @@ async def penalty_type_selected(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data["penalty_manual_amount"] = bool(penalty_type.get("manual_amount"))
     context.user_data["penalty_min_amount"] = penalty_type.get("min_amount")
     context.user_data["penalty_max_amount"] = penalty_type.get("max_amount")
-    coefficient = get_employee_penalty_coefficient(
-        context.user_data["employee_id"],
-        context.user_data["penalty_category"],
-        context.user_data["penalty_date"],
-    )
-    context.user_data["penalty_coefficient"] = coefficient
+    employee_ids = context.user_data.get("employee_ids") or [context.user_data["employee_id"]]
+    coefficients = {
+        employee_id: get_employee_penalty_coefficient(
+            employee_id,
+            context.user_data["penalty_category"],
+            context.user_data["penalty_date"],
+        )
+        for employee_id in employee_ids
+    }
+    context.user_data["penalty_coefficients"] = coefficients
+    context.user_data["penalty_coefficient"] = coefficients[employee_ids[0]]
 
     if not penalty_type.get("manual_amount"):
         base_amount = safe_float(penalty_type.get("amount"))
-        context.user_data["penalty_base_amount"] = base_amount
-        context.user_data["penalty_amount"] = round(base_amount * coefficient, 2)
+        set_penalty_allocations(context, base_amount)
     else:
         context.user_data.pop("penalty_amount", None)
 
@@ -4339,9 +4394,7 @@ async def penalty_amount_received(update: Update, context: ContextTypes.DEFAULT_
         )
         return PENALTY_AMOUNT
 
-    coefficient = context.user_data.get("penalty_coefficient", 1.0)
-    context.user_data["penalty_base_amount"] = amount
-    context.user_data["penalty_amount"] = round(amount * coefficient, 2)
+    set_penalty_allocations(context, amount)
 
     await update.message.reply_text(
         "Если есть фото-доказательства ошибки, отправьте их сюда.\n\n"
@@ -4351,19 +4404,71 @@ async def penalty_amount_received(update: Update, context: ContextTypes.DEFAULT_
     return PENALTY_PHOTOS
 
 
-def build_penalty_preview_from_context(context):
-    employee = get_employee_by_id(context.user_data.get("employee_id"))
-    photo_file_ids = context.user_data.get("penalty_photo_file_ids", [])
-    return format_penalty_preview(
-        employee=employee,
-        penalty_date=context.user_data["penalty_date"],
-        penalty_category=context.user_data["penalty_category"],
-        penalty_type=context.user_data["penalty_type_name"],
-        comment=context.user_data["penalty_comment"],
-        amount=context.user_data["penalty_amount"],
-        photo_count=len(photo_file_ids),
-        coefficient=context.user_data.get("penalty_coefficient", 1.0),
+def split_penalty_amount(amount, parts):
+    """Делит денежную сумму в копейках без потери остатка."""
+    if parts < 1:
+        raise ValueError("Для штрафа нужен хотя бы один сотрудник.")
+    total_cents = int(
+        (Decimal(str(amount)) * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     )
+    quotient, remainder = divmod(total_cents, parts)
+    return [
+        (quotient + (1 if index < remainder else 0)) / 100
+        for index in range(parts)
+    ]
+
+
+def set_penalty_allocations(context, base_amount):
+    employee_ids = context.user_data.get("employee_ids") or [context.user_data.get("employee_id")]
+    coefficients = context.user_data.get("penalty_coefficients", {})
+    shares = split_penalty_amount(base_amount, len(employee_ids))
+    allocations = []
+    for employee_id, base_share in zip(employee_ids, shares):
+        coefficient = safe_float(
+            coefficients.get(employee_id, context.user_data.get("penalty_coefficient", 1.0))
+        ) or 1.0
+        allocations.append({
+            "employee_id": employee_id,
+            "base_share": base_share,
+            "coefficient": coefficient,
+            "amount": round(base_share * coefficient, 2),
+        })
+    context.user_data["penalty_base_amount"] = safe_float(base_amount)
+    context.user_data["penalty_allocations"] = allocations
+    context.user_data["penalty_amount"] = round(sum(item["amount"] for item in allocations), 2)
+    return allocations
+
+
+def build_penalty_preview_from_context(context):
+    photo_file_ids = context.user_data.get("penalty_photo_file_ids", [])
+    allocations = context.user_data.get("penalty_allocations") or set_penalty_allocations(
+        context,
+        context.user_data["penalty_base_amount"],
+    )
+    evidence_text = f"{len(photo_file_ids)} фото" if photo_file_ids else "нет"
+    employee_lines = []
+    for allocation in allocations:
+        employee = get_employee_by_id(allocation["employee_id"])
+        if not employee:
+            continue
+        coefficient_text = ""
+        if allocation["coefficient"] != 1.0:
+            coefficient_text = f" (коэффициент {money(allocation['coefficient'])})"
+        employee_lines.append(
+            f"• {employee['full_name']}: {money(allocation['amount'])} ₽{coefficient_text}"
+        )
+    return "\n".join([
+        "Проверьте штраф:",
+        "",
+        f"Сотрудники ({len(employee_lines)}):",
+        *employee_lines,
+        f"Дата: {context.user_data['penalty_date']}",
+        f"Категория: {context.user_data['penalty_category']}",
+        f"Тип штрафа: {context.user_data['penalty_type_name']}",
+        f"Общая сумма до коэффициентов: {money(context.user_data['penalty_base_amount'])} ₽",
+        f"Комментарий: {context.user_data['penalty_comment']}",
+        f"Фото-доказательства: {evidence_text}",
+    ])
 
 
 async def penalty_photo_received(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4403,7 +4508,6 @@ async def penalty_confirm_received(update: Update, context: ContextTypes.DEFAULT
     query = update.callback_query
     await query.answer()
 
-    employee = get_employee_by_id(context.user_data.get("employee_id"))
     current_employee = current_employee_or_none(update)
     created_by = current_employee["full_name"] if current_employee else str(update.effective_user.id)
     penalty_date = context.user_data["penalty_date"]
@@ -4411,60 +4515,78 @@ async def penalty_confirm_received(update: Update, context: ContextTypes.DEFAULT
     penalty_type_id = context.user_data.get("penalty_type_id")
     penalty_type = context.user_data["penalty_type_name"]
     penalty_comment = context.user_data["penalty_comment"]
-    amount = context.user_data["penalty_amount"]
     photo_file_ids = context.user_data.get("penalty_photo_file_ids", [])
-
-    penalty_id = append_penalty(
-        employee,
-        penalty_date,
-        penalty_category,
-        penalty_type,
-        penalty_comment,
-        amount,
-        created_by,
+    allocations = context.user_data.get("penalty_allocations") or set_penalty_allocations(
+        context,
+        context.user_data["penalty_base_amount"],
     )
+    saved_lines = []
+    topic_statuses = []
+    auto_statuses = []
 
-    try:
-        delivery = await send_penalty_to_topic(
-            context=context,
-            employee=employee,
-            penalty_date=penalty_date,
-            penalty_category=penalty_category,
-            penalty_type=penalty_type,
-            comment=penalty_comment,
-            amount=amount,
-            created_by=created_by,
-            photo_file_ids=photo_file_ids,
-            coefficient=context.user_data.get("penalty_coefficient", 1.0),
+    for allocation in allocations:
+        employee = get_employee_by_id(allocation["employee_id"])
+        if not employee:
+            logging.error("Не найден сотрудник при сохранении штрафа: %s", allocation["employee_id"])
+            continue
+        amount = allocation["amount"]
+        coefficient = allocation["coefficient"]
+        penalty_id = append_penalty(
+            employee,
+            penalty_date,
+            penalty_category,
+            penalty_type,
+            penalty_comment,
+            amount,
+            created_by,
         )
-        topic_status = save_penalty_topic_delivery(penalty_id, delivery)
-    except Exception as error:
-        logging.exception("Не удалось отправить штраф в тему Telegram")
-        topic_status = f"Штраф записан в таблицу, но не отправлен в тему ⚠️\nОшибка: {error}"
+        saved_lines.append(f"• {employee['full_name']}: {money(amount)} ₽")
 
-    auto_status = None
-    if penalty_type_id == PENALTY_ABSENCE_NO_REASON_TYPE_ID:
-        auto_status = await maybe_send_third_absence_notice(
-            context=context,
-            employee=employee,
-            penalty_date=penalty_date,
-            created_by=created_by,
-            coefficient=context.user_data.get("penalty_coefficient", 1.0),
-        )
+        try:
+            delivery = await send_penalty_to_topic(
+                context=context,
+                employee=employee,
+                penalty_date=penalty_date,
+                penalty_category=penalty_category,
+                penalty_type=penalty_type,
+                comment=penalty_comment,
+                amount=amount,
+                created_by=created_by,
+                photo_file_ids=photo_file_ids,
+                coefficient=coefficient,
+            )
+            topic_statuses.append(save_penalty_topic_delivery(penalty_id, delivery))
+        except Exception as error:
+            logging.exception("Не удалось отправить штраф в тему Telegram")
+            topic_statuses.append(
+                f"Штраф для {employee['full_name']} записан в таблицу, "
+                f"но не отправлен в тему ⚠️ Ошибка: {error}"
+            )
 
-    extra_status = f"\n\n{auto_status}" if auto_status else ""
+        if penalty_type_id == PENALTY_ABSENCE_NO_REASON_TYPE_ID:
+            auto_status = await maybe_send_third_absence_notice(
+                context=context,
+                employee=employee,
+                penalty_date=penalty_date,
+                created_by=created_by,
+                coefficient=coefficient,
+            )
+            if auto_status:
+                auto_statuses.append(auto_status)
+
+    unique_topic_statuses = list(dict.fromkeys(topic_statuses))
+    status_text = "\n".join(unique_topic_statuses + auto_statuses)
 
     await query.edit_message_text(
         "Штраф добавлен ✅\n\n"
-        f"Сотрудник: {employee['full_name']}\n"
+        f"Сотрудники ({len(saved_lines)}):\n" + "\n".join(saved_lines) + "\n"
         f"Дата: {penalty_date}\n"
         f"Категория: {penalty_category}\n"
         f"Тип штрафа: {penalty_type}\n"
-        f"Коэффициент штрафа - {money(context.user_data.get('penalty_coefficient', 1.0))}\n"
         f"Комментарий: {penalty_comment}\n"
-        f"Сумма: {money(amount)}\n\n"
+        f"Общая сумма до коэффициентов: {money(context.user_data['penalty_base_amount'])} ₽\n\n"
         f"Фото-доказательства: {len(photo_file_ids) if photo_file_ids else 'нет'}\n\n"
-        f"{topic_status}{extra_status}",
+        f"{status_text}",
         reply_markup=penalties_keyboard(),
     )
     context.user_data.clear()

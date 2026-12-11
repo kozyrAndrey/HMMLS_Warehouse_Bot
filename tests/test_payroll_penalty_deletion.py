@@ -13,10 +13,14 @@ from modules.payroll.google_sheets import (
 from modules.payroll.handlers import (
     delete_penalty_topic_messages,
     penalties_keyboard,
+    penalty_confirm_received,
+    penalty_employees_keyboard,
     penalty_type_group_keyboard,
     penalty_type_keyboard,
     payroll_main_keyboard,
+    set_penalty_allocations,
     send_penalty_to_topic,
+    split_penalty_amount,
 )
 
 
@@ -174,6 +178,74 @@ class PenaltyTopicMessageTests(unittest.IsolatedAsyncioTestCase):
         bot.delete_message.assert_any_await(chat_id=-100123, message_id=301)
         bot.delete_message.assert_any_await(chat_id=-100123, message_id=302)
         self.assertIn("удалено", status)
+
+
+class SharedPenaltyTests(unittest.IsolatedAsyncioTestCase):
+    def test_employee_picker_marks_every_selected_employee(self):
+        employees = [
+            {"employee_id": "emp-1", "full_name": "Первый"},
+            {"employee_id": "emp-2", "full_name": "Второй"},
+        ]
+        with patch("modules.payroll.handlers.get_employees", return_value=employees):
+            keyboard = penalty_employees_keyboard(["emp-2"])
+
+        self.assertEqual(keyboard.inline_keyboard[0][0].text, "▫️ Первый")
+        self.assertEqual(keyboard.inline_keyboard[1][0].text, "✅ Второй")
+        self.assertEqual(keyboard.inline_keyboard[2][0].callback_data, "pnemp:done")
+        self.assertIn("(1)", keyboard.inline_keyboard[2][0].text)
+
+    def test_total_is_split_in_kopecks_without_loss(self):
+        self.assertEqual(split_penalty_amount(1000, 2), [500, 500])
+        self.assertEqual(split_penalty_amount(1000, 3), [333.34, 333.33, 333.33])
+
+    def test_allocations_use_each_employees_coefficient(self):
+        context = SimpleNamespace(user_data={
+            "employee_ids": ["emp-1", "emp-2"],
+            "penalty_coefficients": {"emp-1": 1.0, "emp-2": 1.35},
+        })
+
+        allocations = set_penalty_allocations(context, 1000)
+
+        self.assertEqual([item["base_share"] for item in allocations], [500, 500])
+        self.assertEqual([item["amount"] for item in allocations], [500, 675])
+
+    async def test_confirmation_creates_a_separate_share_for_each_employee(self):
+        employees = {
+            "emp-1": {"employee_id": "emp-1", "full_name": "Первый"},
+            "emp-2": {"employee_id": "emp-2", "full_name": "Второй"},
+        }
+        callback_query = SimpleNamespace(answer=AsyncMock(), edit_message_text=AsyncMock())
+        update = SimpleNamespace(
+            callback_query=callback_query,
+            effective_user=SimpleNamespace(id=123),
+        )
+        context = SimpleNamespace(user_data={
+            "employee_ids": ["emp-1", "emp-2"],
+            "employee_id": "emp-1",
+            "penalty_date": "11.12.2026",
+            "penalty_category": "Отправка",
+            "penalty_type_id": "wrong_shipping",
+            "penalty_type_name": "Неверная отправка",
+            "penalty_comment": "Перепутали заказ",
+            "penalty_base_amount": 1000,
+            "penalty_coefficients": {"emp-1": 1.0, "emp-2": 1.0},
+            "penalty_photo_file_ids": [],
+        })
+        set_penalty_allocations(context, 1000)
+
+        with (
+            patch("modules.payroll.handlers.current_employee_or_none", return_value={"full_name": "Руководитель"}),
+            patch("modules.payroll.handlers.get_employee_by_id", side_effect=employees.get),
+            patch("modules.payroll.handlers.append_penalty", side_effect=["penalty-1", "penalty-2"]) as append,
+            patch("modules.payroll.handlers.send_penalty_to_topic", new=AsyncMock(return_value={"status": "Отправлено", "message_ids": []})),
+        ):
+            await penalty_confirm_received(update, context)
+
+        self.assertEqual(append.call_count, 2)
+        self.assertEqual([call.args[5] for call in append.call_args_list], [500, 500])
+        result_text = callback_query.edit_message_text.await_args.args[0]
+        self.assertIn("Первый: 500 ₽", result_text)
+        self.assertIn("Второй: 500 ₽", result_text)
 
 
 if __name__ == "__main__":
